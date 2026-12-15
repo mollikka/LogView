@@ -2,6 +2,10 @@
 
 View live `[program-name]` logs in an interactive terminal.
 
+![view the whole log feed live](examples/all.png)
+![look at an individual program's log (with json pretty printing)](examples/json.png)
+![search multiple logs for string matches](examples/search.png)
+
 ```sh
 ./your-script.sh 2>&1 | python3 logview.py
 ```
