@@ -1,5 +1,14 @@
 # Logview development context
 
+## Required after every change
+
+Update all four in the same change, including for follow-up fixes.
+
+- Update `README.md` with the current user or developer guidance.
+- Append the request and outcome to `PROMPT.md`.
+- Update `LLM_CONTEXT.md` with the decisions and behavior future work must preserve.
+- Add or revise regression coverage in `tests/` and run `python3 -m unittest discover -s tests`.
+
 Logview is a standalone Python curses CLI for following logs from several programs in one interactive terminal. The implementation is in [logview.py](logview.py). It uses the Python standard library and was developed and exercised on macOS with Python 3.9.
 
 ## Input and launch
