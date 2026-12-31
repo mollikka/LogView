@@ -24,6 +24,12 @@ Pipe your existing launcher into LogView from the checkout:
 
 Or copy [examples/example.sh](examples/example.sh) into your project. Set `PROJECT_DIRECTORY` and `SCRIPT_DIRECTORY` to your project and LogView checkout, respectively. Replace the sample npm commands and run the copy with Bash.
 
+## Long-running sessions
+
+LogView keeps the latest **50,000 input lines** across all programs. Use `python3 logview.py --max-lines 100000` to keep more history. Larger buffers use more memory and can make new searches slower.
+
+Live search updates as lines arrive and expire. JSON formatting and word wrap run only on records needed to display or scroll the current page. Both modes leave the search text and line limit unchanged.
+
 ## Controls
 
 - **Tab / Shift+Tab** switches views. Program tabs show time since the last log line.
@@ -44,4 +50,4 @@ Or copy [examples/example.sh](examples/example.sh) into your project. Set `PROJE
 
 ## Develop
 
-Run smoke tests with `python3 -m unittest discover -s tests`.
+Run `python3 -m unittest discover -s tests` for terminal, navigation, and performance regression checks.

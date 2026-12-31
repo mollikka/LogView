@@ -1,5 +1,14 @@
 # Logview development context
 
+## Required after every change
+
+Update all four in the same change, including for follow-up fixes.
+
+- Update `README.md` with the current user or developer guidance.
+- Append the request and outcome to `PROMPT.md`.
+- Update `LLM_CONTEXT.md` with the decisions and behavior future work must preserve.
+- Add or revise regression coverage in `tests/` and run `python3 -m unittest discover -s tests`.
+
 Logview is a standalone Python curses CLI for following logs from several programs in one interactive terminal. The implementation is in [logview.py](logview.py). It uses the Python standard library and was developed and exercised on macOS with Python 3.9.
 
 ## Input and launch
@@ -43,7 +52,8 @@ Programs may buffer output or disable colors when writing to a pipe. Configure t
 
 ## Implementation and verification
 
-- `main()` duplicates the piped input before restoring terminal file descriptors for curses. A daemon reader thread timestamps incoming records with a monotonic clock and passes them through a bounded queue. The UI stores records in a bounded deque.
-- `parse_line()` recognizes prefixes and builds styled spans from ANSI SGR sequences. `program_color()` and `color_name()` set the program-name foreground. `pretty_spans()` and `wrap_spans()` turn retained records into display rows. Search operates on the original normalized text.
-- Run the regression suite from the repository root with `python3 -m unittest discover -s tests`. The pseudo-terminal checks exercise tab order, search styling and navigation, wrap, JSON formatting, EOF, and Ctrl+C. Unit checks cover ANSI styling, stable hash mapping, and JSON formatting edge cases.
+- `main()` duplicates the piped input before restoring terminal file descriptors for curses. A daemon reader thread timestamps incoming records with a monotonic clock and passes them through a bounded queue. The UI checks for keys after 1,000 records or about 20 ms of input processing, whichever comes first. It polls without waiting after a full batch and waits up to 100 ms when the queue drains.
+- `parse_line()` recognizes prefixes and builds styled spans from ANSI SGR sequences. `LogBuffer` retains those spans and the case-folded search text. Its global and per-program result deques reference the same records. Append and evict from these in order, removing empty result groups while preserving tab metadata. With an unchanged query, test only new lines. A narrower query can filter prior matches. Broadening the query must consider all retained records.
+- `LogPage` applies program colors, JSON formatting, and wrapping only to records needed for display or navigation. Keep the header count in input lines and scroll in display rows. The paused anchor identifies the bottom record by sequence number and row offset. If it expires, show the earliest retained page until the user scrolls or resumes following. Avoid building a list of display rows for the entire history.
+- Run the regression suite from the repository root with `python3 -m unittest discover -s tests`. The pseudo-terminal checks exercise tab order, search styling and navigation, wrap, JSON formatting, EOF, and Ctrl+C. Scripted window tests check scrolling, eviction, and keyboard polling under load. Count search checks and formatter calls to catch repeated work independently of machine speed.
 - Per-process exit detection has no defined input protocol. Any future feature that marks a specific program as exited would need an explicit lifecycle signal from the producer or launcher.

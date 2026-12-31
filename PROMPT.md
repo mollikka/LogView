@@ -148,3 +148,21 @@ Updated [logview.py](./outputs/logview.py). **Ctrl+C** is now the only exit shor
 If one program exits, its tab and retained logs stay visible, and its idle timer keeps counting from the last line it wrote. The viewer only sees log lines, so it can’t tell whether the program exited or is just quiet.
 
 When the entire input pipe closes, the viewer shows **EOF** and stays open so you can browse and search the remaining logs. **Ctrl+C** closes it.
+
+> create an LLM context md file for everything I specified and we learned in this chat for use in further development
+
+[LLM_CONTEXT.md](LLM_CONTEXT.md) records the viewer’s requirements, implementation decisions, and verification guidance.
+
+> Add a "hide stale" feature, which hides services that haven't had an update in 10 minutes or more. Shortcut h
+
+Press **h** to hide service tabs idle for at least 10 minutes. If the selected tab expires, the viewer returns to **All**, where retained logs remain searchable. New output restores the tab without changing the selection.
+
+> also update PROMPT.md each time. Write down in LLM_CONTEXT that README,  PROMPT, LLM_CONTEXT and tests need to be updated after each change
+
+The development instructions in [LLM_CONTEXT.md](LLM_CONTEXT.md) and [README.md](README.md) require all four updates after every change. The idle-time regression test also checks that a returning service keeps the viewer on **All**.
+
+> I run the logview script usually for hours in a project that has 20 subprograms and the log gets full after a while. The program becomes unresponsive and laggy, especially when json mode or search is on. Optimize it.
+
+LogView now updates live results as records arrive and expire. It colors prefixes, formats JSON, and wraps lines on demand. The viewer checks the keyboard between input batches and keeps the existing 50,000-line default.
+
+Verified with the regression suite and a pseudo-terminal replay of 500,001 lines from 20 simulated programs with search, JSON formatting, and wrapping enabled.
