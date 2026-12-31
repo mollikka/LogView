@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """View a stream of [program] log lines in an interactive terminal."""
 import argparse
+import bisect
 import collections
 import curses
 import fcntl
 import functools
 import hashlib
+import itertools
 import json
 import os
 import queue
@@ -85,6 +87,7 @@ def sgr(sequence, style):
 
 
 def parse_line(raw, styles):
+    raw = raw.rstrip("\r\n")
     spans = []
     prefix = PREFIX.match(ESCAPE.sub("", raw))
     name = prefix[1] if prefix else None
@@ -92,7 +95,8 @@ def parse_line(raw, styles):
     offset = 0
 
     def append(chunk):
-        chunk = "".join(c for c in chunk if c.isprintable() or c == "\t")
+        if not chunk.isprintable():
+            chunk = "".join(c for c in chunk if c.isprintable() or c == "\t")
         if chunk:
             spans.append((chunk, style))
 
@@ -369,15 +373,126 @@ def read_logs(source, inbox):
         inbox.put((None, None))
 
 
+Record = collections.namedtuple("Record", "number name text spans")
+
+
+class LogBuffer:
+    """Keep ordered references to the active query's results for All and each tab."""
+
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.sequence = 0
+        self.records = collections.deque()
+        self.needle = ""
+        self.matches = collections.deque()
+        self.by_name = collections.defaultdict(collections.deque)
+
+    def _add_match(self, record):
+        self.matches.append(record)
+        self.by_name[record.name].append(record)
+
+    def append(self, name, text, spans):
+        """Store the case-folded search text and original ANSI spans from parse_line."""
+        if len(self.records) == self.capacity:
+            oldest = self.records.popleft()
+            if self.matches and self.matches[0] is oldest:
+                self.matches.popleft()
+                program = self.by_name[oldest.name]
+                program.popleft()
+                if not program:
+                    del self.by_name[oldest.name]
+
+        self.sequence += 1
+        record = Record(self.sequence, name, text, spans)
+        self.records.append(record)
+        if not self.needle or self.needle in text:
+            self._add_match(record)
+
+    def search(self, query):
+        needle = query.casefold()
+        if needle == self.needle:
+            return
+        # Extending a query can only remove matches. Backspacing can restore them.
+        candidates = self.matches if self.needle in needle else self.records
+        self.needle = needle
+        self.matches = collections.deque()
+        self.by_name.clear()
+        for record in candidates:
+            if not needle or needle in record.text:
+                self._add_match(record)
+
+
+class LogPage:
+    """Walk display rows from a (record number, row offset) scroll position."""
+
+    def __init__(self, records, height, program_colors, pretty_json, wrap_width):
+        self.records = records
+        self.height = height
+        self.program_colors = program_colors
+        self.pretty_json = pretty_json
+        self.wrap_width = wrap_width
+
+    def _rows(self, record):
+        spans = record.spans
+        if record.name is not None:
+            spans = tuple(color_name(spans, self.program_colors[record.name]))
+        lines = pretty_spans(spans) if self.pretty_json else (spans,)
+        if self.wrap_width:
+            return [row for line in lines for row in wrap_spans(line, self.wrap_width)]
+        return lines
+
+    def _walk(self, anchor, direction):
+        if anchor is None:
+            index = 0 if direction == 1 else len(self.records) - 1
+        else:
+            # Record numbers are ordered even in a sparse search or program tab.
+            index = bisect.bisect_left(self.records, (anchor[0],))
+        while 0 <= index < len(self.records):
+            record = self.records[index]
+            rows = self._rows(record)
+            if anchor is not None:
+                offset = min(anchor[1], len(rows) - 1)
+                anchor = None
+            else:
+                offset = 0 if direction == 1 else len(rows) - 1
+            while 0 <= offset < len(rows):
+                yield (record.number, offset), rows[offset]
+                offset += direction
+            index += direction
+
+    def visible(self, anchor):
+        if anchor and self.records and anchor[0] < self.records[0].number:
+            # The paused position aged out. Show the first retained page.
+            return list(itertools.islice(self._walk(None, 1), self.height))
+        return list(itertools.islice(self._walk(anchor, -1), self.height))[::-1]
+
+    def scroll(self, shown, key):
+        bottom = shown[-1][0]
+        step = self.height if key in (curses.KEY_PPAGE, curses.KEY_NPAGE) else 1
+        if key in (curses.KEY_UP, curses.KEY_PPAGE):
+            previous = list(itertools.islice(self._walk(bottom, -1), step, step + self.height))
+            if len(previous) == self.height:
+                return previous[0][0]
+            # Clamp at the first full page, just like Home.
+        if key in (curses.KEY_DOWN, curses.KEY_NPAGE):
+            rows = self._walk(bottom, 1)
+            step = max(step, self.height - len(shown))
+        else:
+            rows = self._walk(None, 1)
+            step = self.height - 1
+        # Look one row ahead to resume following at the end.
+        target = list(itertools.islice(rows, step, step + 2))
+        return target[0][0] if len(target) == 2 else None
+
+
 def view(window, inbox, capacity):
     colors = Colors()
-    window.timeout(100)
     try:
         curses.curs_set(0)
     except curses.error:
         pass
 
-    records = collections.deque(maxlen=capacity)
+    logs = LogBuffer(capacity)
     last = {}
     styles = {}
     program_colors = {}
@@ -393,17 +508,19 @@ def view(window, inbox, capacity):
     pretty_json = False
     eof = False
     input_error = None
-    sequence = 0
     dirty = True
     previous_size = None
     previous_second = None
-    shown = []
 
     while True:
+        # Bound time as well as line count when producers send large messages.
+        deadline = time.monotonic() + 0.020
+        timeout = 0
         for _ in range(1000):
             try:
                 received, raw = inbox.get_nowait()
             except queue.Empty:
+                timeout = 100
                 break
             if received is None:
                 if raw is None:
@@ -413,14 +530,13 @@ def view(window, inbox, capacity):
                 dirty = True
                 continue
             name, plain, spans = parse_line(raw, styles)
-            if name is not None:
-                if name not in program_colors:
-                    program_colors[name] = program_color(name, palette)
-                spans = color_name(spans, program_colors[name])
+            if name is not None and name not in program_colors:
+                program_colors[name] = program_color(name, palette)
             last[name] = received
-            sequence += 1
-            records.append((sequence, name, plain, tuple(spans)))
+            logs.append(name, plain, tuple(spans))
             dirty = True
+            if time.monotonic() >= deadline:
+                break
 
         if len(tabs) != len(last) + 1:
             active = tabs[selected]
@@ -436,22 +552,12 @@ def view(window, inbox, capacity):
         content_col = sidebar + 1
         content_width = max(2, width - content_col - 1)
         if dirty or previous_size != size:
-            needle = query.casefold()
-            search_results = [entry for entry in records if needle in entry[2]]
-            matching_names = {entry[1] for entry in search_results} if needle else set()
-            matches = ([entry for entry in search_results if entry[1] == tabs[selected]]
-                       if selected else search_results)
-            shown = [((number, index), row)
-                     for number, _, _, spans in matches
-                     for index, row in enumerate(
-                         row for line in (pretty_spans(spans) if pretty_json else (spans,))
-                         for row in (wrap_spans(line, content_width) if wrapped else (line,))
-                     )]
-        end = len(shown)
-        if anchor is not None:
-            # Keep the same bottom record as new matching lines arrive.
-            end = next((i + 1 for i in range(len(shown) - 1, -1, -1)
-                        if shown[i][0] <= anchor), min(page, len(shown)))
+            logs.search(query)
+            matching_names = logs.by_name if query else ()
+            matches = logs.by_name.get(tabs[selected], ()) if selected else logs.matches
+            viewport = LogPage(matches, page, program_colors, pretty_json,
+                               content_width if wrapped else None)
+            shown = viewport.visible(anchor)
         if dirty or previous_size != size or previous_second != int(now):
             window.erase()
             if height < 5 or width < 24:
@@ -491,8 +597,7 @@ def view(window, inbox, capacity):
                     status = f"Read error: {input_error}"
                 label(window, 0, content_col, f"{scope} · {status} · {len(matches):,} lines",
                       content_width, curses.A_BOLD)
-                start = max(0, end - page)
-                for row, (_, spans) in enumerate(shown[start:end], 1):
+                for row, (_, spans) in enumerate(shown, 1):
                     draw(window, row, content_col, spans, content_width, colors.attr, horizontal)
                 if not shown:
                     message = "No matches" if query else "Waiting for logs…" if not eof else "No logs"
@@ -511,6 +616,8 @@ def view(window, inbox, capacity):
             previous_size, previous_second = size, int(now)
             dirty = False
 
+        # Poll for keys between full batches without sleeping on a backlog.
+        window.timeout(timeout)
         try:
             key = window.get_wch()
         except curses.error:
@@ -556,10 +663,7 @@ def view(window, inbox, capacity):
             horizontal = max(0, horizontal + (-8 if key == curses.KEY_LEFT else 8))
         elif shown and key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE,
                                curses.KEY_NPAGE, curses.KEY_HOME):
-            step = {curses.KEY_UP: -1, curses.KEY_DOWN: 1, curses.KEY_PPAGE: -page,
-                    curses.KEY_NPAGE: page, curses.KEY_HOME: -end}[key]
-            target = max(min(len(shown), page), end + step)
-            anchor = None if target >= len(shown) else shown[target - 1][0]
+            anchor = viewport.scroll(shown, key)
         dirty = True
 
 
